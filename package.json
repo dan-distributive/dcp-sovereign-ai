@@ -1,0 +1,10 @@
+{
+  "name": "dcp-sovereign-ai",
+  "version": "1.0.0",
+  "description": "Fine-tune and run an open AI model on hardware an organization already owns, with DCP: federated LoRA training, swarm labelling and an analyst answer, without moving the data.",
+  "license": "MIT",
+  "private": true,
+  "dependencies": {
+    "dcp-client": "^5.9.0"
+  }
+}

@@ -1,0 +1,8 @@
+numpy
+torch
+transformers
+safetensors
+tokenizers
+onnx
+onnxruntime
+onnxruntime-genai

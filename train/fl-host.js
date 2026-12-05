@@ -1,0 +1,158 @@
+#!/usr/bin/env node
+/**
+ * @file    fl-host.js
+ *          Federated LoRA fine-tuning on DCP. Each round, every site's shard trains the shared adapter in its
+ *          own slice, a dev slice scores the adapter going in, and the returned adapters are averaged by shard
+ *          size (FedAvg). All rounds run in one open job, so sandboxes keep the model loaded between rounds.
+ *          Slices carry only the adapter and a reference into fl-data.json on the internal data server: the
+ *          notes never pass through the scheduler.
+ *          Usage: node train/fl-host.js --server http://10.0.0.5:8000 [--rounds 3] [--epochs 1] [--lr 3e-4]
+ *                 [--resume work/adapters/round-1.json --start-round 1]
+ * @author  Dan Desjardins
+ * @date    2026-12-03
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { WORK, connect, computeGroup, option, dataServer } = require('../lib/dcp');
+
+const SERVER = dataServer();
+const DATA_URL = `${SERVER}/data/fl-data.json`;
+const rounds = Number(option('rounds', 3));
+const sliceTimeoutMs = Number(option('slice-timeout', 30)) * 60000;
+const manifest = JSON.parse(fs.readFileSync(path.join(WORK, 'weights.json'), 'utf8'));
+const data = JSON.parse(fs.readFileSync(path.join(WORK, 'serve/data/fl-data.json'), 'utf8'));
+const ADAPTERS = path.join(WORK, 'adapters');
+
+/* Prompts are padded to one of a few lengths (64 apart), so each compiled program is reused */
+const longest = Math.max(...data.shards.flat().concat(data.dev).map((e) => e.ids.length));
+const buckets = [256];
+while (buckets[buckets.length - 1] < longest)
+  buckets.push(buckets[buckets.length - 1] + 64);
+
+const arg = {
+  manifest, buckets, codeTokens: data.codeTokens,
+  base: `${SERVER}/model`, pieces: Math.ceil(manifest.total / (10 * 1024 * 1024)),
+  lr: Number(option('lr', 3e-4)), epochs: Number(option('epochs', 1)),
+  cacheMB: Number(option('cache-mb', 300)),
+};
+
+/* LoRA init as peft does it: A uniform in +-1/sqrt(in), B zero */
+function initAdapter()
+{
+  const H = manifest.hidden, R = manifest.rank, Q = manifest.heads * manifest.headDim, KV = manifest.kvHeads * manifest.headDim;
+  const dims = { q: [H, Q], k: [H, KV], v: [H, KV], o: [Q, H], gate: [H, manifest.ffn], up: [H, manifest.ffn], down: [manifest.ffn, H] };
+  let s = 2026;
+  const ad = {};
+  for (let j = 0; j < manifest.top; j++)
+    for (const [n, [din, dout]] of Object.entries(dims))
+    {
+      const A = new Float32Array(din * R), bound = 1 / Math.sqrt(din);
+      for (let i = 0; i < A.length; i++)
+      {
+        s = (Math.imul(s, 1103515245) + 12345) >>> 0;
+        A[i] = (s / 4294967296 * 2 - 1) * bound;
+      }
+      ad[`${j}.A_${n}`] = A;
+      ad[`${j}.B_${n}`] = new Float32Array(R * dout);
+    }
+  return ad;
+}
+
+/* FedAvg: mean of the sites' adapters weighted by their number of examples */
+function average(results)
+{
+  const total = results.reduce((a, r) => a + r.n, 0);
+  const out = {};
+  for (const k of Object.keys(results[0].adapter))
+  {
+    const acc = new Float32Array(results[0].adapter[k].length);
+    for (const r of results)
+    {
+      const a = Float32Array.from(Object.values(r.adapter[k]));
+      for (let i = 0; i < acc.length; i++)
+        acc[i] += a[i] * (r.n / total);
+    }
+    out[k] = acc;
+  }
+  return out;
+}
+
+/* One open job for all rounds; slices are added per round and results matched by slice number (from 1) */
+async function openJob(compute, name)
+{
+  const { addSlices } = require('dcp/job');
+  const job = compute.for([], String(require('./fl-work')), [arg]);
+  job.autoClose = false;
+  job.computeGroups = [computeGroup()];
+  job.public.name = name;
+  job.requires(['jax-js/jax-js.js', './qwen3-jax']);
+  job.requirements.environment = { webgpu: true };
+  const pending = new Map();
+  let next = 1;
+  job.on('result', (ev) =>
+  {
+    const done = pending.get(ev.sliceNumber);
+    pending.delete(ev.sliceNumber);
+    if (done)
+      done(ev.result);
+  });
+  job.on('error', (e) => console.log('[slice error]', e.message));
+  let exec;
+  await new Promise((resolve, reject) =>
+  {
+    job.on('accepted', () => { console.log('job', job.id); resolve(); });
+    exec = job.exec().catch(reject);
+  });
+
+  /* A slice lost with its worker can wait a long time for reassignment: after sliceTimeoutMs it is added
+     again and whichever copy returns first is used */
+  async function one(datum)
+  {
+    for (;;)
+    {
+      const n = next++;
+      const result = new Promise((resolve) => pending.set(n, resolve));
+      await addSlices([datum], job.id);
+      const r = await Promise.race([result, new Promise((resolve) => setTimeout(resolve, sliceTimeoutMs, null))]);
+      if (r)
+        return r;
+      console.log(`slice ${n} (${datum.mode}) not back after ${sliceTimeoutMs / 60000} min, adding it again`);
+    }
+  }
+  return {
+    run: (slices) => Promise.all(slices.map(one)),
+    close: async () => { job.close(); await exec; },
+  };
+}
+
+async function main()
+{
+  const compute = await connect();
+  const load = (file) => Object.fromEntries(Object.entries(JSON.parse(fs.readFileSync(file, 'utf8'))).map(([k, v]) => [k, Float32Array.from(v)]));
+  const save = (ad, file) => fs.writeFileSync(file, JSON.stringify(Object.fromEntries(Object.entries(ad).map(([k, v]) => [k, Array.from(v)]))));
+  let adapter = option('resume') ? load(option('resume')) : initAdapter();
+  fs.mkdirSync(ADAPTERS, { recursive: true });
+  const job = await openJob(compute, `Federated fine-tune: ${data.sites.length} sites, ${rounds} rounds`);
+
+  /* Round r trains on every shard and scores the adapter going in; the last round only scores */
+  for (let r = Number(option('start-round', 0)); r <= rounds; r++)
+  {
+    const t0 = Date.now();
+    const train = r < rounds ? data.shards.map((_, i) => ({ mode: 'train', data: { url: DATA_URL, index: i }, adapter, seed: 1000 * r + i + 1 })) : [];
+    const res = await job.run([...train, { mode: 'eval', data: { url: DATA_URL, dev: true }, adapter }]);
+    const ev = res.pop();
+    console.log(JSON.stringify({ afterRounds: r, devAccuracy: +(ev.correct / ev.n).toFixed(3),
+      sites: data.sites, examples: res.map((x) => x.n), trainLoss: res.map((x) => +x.meanLoss.toFixed(3)),
+      msPerStep: res.map((x) => Math.round(x.computeMs / x.steps)), wallSec: Math.round((Date.now() - t0) / 1000) }));
+    if (res.length)
+    {
+      adapter = average(res);
+      save(adapter, path.join(ADAPTERS, `round-${r + 1}.json`));
+    }
+  }
+  await job.close();
+  console.log(`adapter: ${path.join(ADAPTERS, `round-${rounds}.json`)}`);
+  process.exit(0);
+}
+main().catch((e) => { console.error(e); process.exit(1); });

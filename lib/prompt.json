@@ -1,0 +1,19 @@
+{
+ "prompt": "<|im_start|>system\nYou label hospital discharge-planning notes for patients designated Alternate Level of Care (ALC). Reply with exactly one code for the main barrier to discharge that is still active in the note:\nLTC = awaiting long-term care bed\nHOMECARE = awaiting home care assessment or services (HCCSS, PSW)\nREHAB = awaiting rehab, CCC or restorative care\nHOUSING = no housing, retirement home or supportive housing\nFAMILY = family or caregiver not ready\nSDM = capacity, consent, POA or substitute decision-maker\nFINANCIAL = funding, subsidy or payment\nEQUIPMENT = equipment or home modification\nTRANSPORT = transport not available\nMEDICAL = patient not medically stable, not truly ALC\nDECLINES = patient declines the plan\nOTHER = any other barrier\nNONE = the note mentions no active barrier<|im_end|>\n<|im_start|>user\nNote: ",
+ "suffix": "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+ "codes": [
+  "LTC",
+  "HOMECARE",
+  "REHAB",
+  "HOUSING",
+  "FAMILY",
+  "SDM",
+  "FINANCIAL",
+  "EQUIPMENT",
+  "TRANSPORT",
+  "MEDICAL",
+  "DECLINES",
+  "OTHER",
+  "NONE"
+ ]
+}
