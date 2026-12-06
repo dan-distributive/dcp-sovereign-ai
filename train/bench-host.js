@@ -17,6 +17,7 @@ const path = require('path');
 const { WORK, connect, computeGroup, option, dataServer } = require('../lib/dcp');
 
 const SERVER = dataServer();
+const pollMin = Number(option('poll-min', 3));
 const DATA_URL = `${SERVER}/data/fl-data.json`;
 const rounds = Number(option('rounds', 3));
 const manifest = JSON.parse(fs.readFileSync(option('manifest', path.join(WORK, 'weights.json')), 'utf8'));
@@ -80,7 +81,7 @@ function average(results)
 /* One open job for all rounds; slices are added per round and results matched by slice number (from 1) */
 async function openJob(compute, name)
 {
-  const { addSlices } = require('dcp/job');
+  const { addSlices, fetchResults } = require('dcp/job');
   const job = compute.for([], String(require('./bench-work')), [arg]);
   job.autoClose = false;
   job.computeGroups = [computeGroup()];
@@ -89,13 +90,14 @@ async function openJob(compute, name)
   job.requirements.environment = { webgpu: true };
   const pending = new Map();
   let next = 1;
-  job.on('result', (ev) =>
+  const deliver = (n, value) =>
   {
-    const done = pending.get(ev.sliceNumber);
-    pending.delete(ev.sliceNumber);
+    const done = pending.get(n);
+    pending.delete(n);
     if (done)
-      done(ev.result);
-  });
+      done(value);
+  };
+  job.on('result', (ev) => deliver(ev.sliceNumber, ev.result));
   job.on('error', (e) => console.log('[slice error]', e.message));
   let exec;
   await new Promise((resolve, reject) =>
@@ -103,6 +105,31 @@ async function openJob(compute, name)
     job.on('accepted', () => { console.log('job', job.id); resolve(); });
     exec = job.exec().catch(reject);
   });
+
+  /* Temporary: a lost result event used to stall a run for hours, so also poll the scheduler for stored
+     results every pollMin minutes. Fetching removes a result, so whichever path gets it first delivers it.
+     Remove once the platform guarantees result delivery. */
+  let polling = false;
+  const poll = setInterval(async () =>
+  {
+    if (polling || !pending.size)
+      return;
+    polling = true;
+    try
+    {
+      for (const r of await fetchResults(job.id))
+        if (pending.has(r.slice))
+        {
+          console.log(`slice ${r.slice} result fetched by polling`);
+          deliver(r.slice, r.value);
+        }
+    }
+    catch (e)
+    {
+      console.log('[result poll]', e.message);
+    }
+    polling = false;
+  }, pollMin * 60000);
 
   /* The scheduler reassigns a slice whose worker stops reporting progress */
   async function one(datum)
@@ -114,7 +141,7 @@ async function openJob(compute, name)
   }
   return {
     run: (slices) => Promise.all(slices.map(one)),
-    close: async () => { job.close(); await exec; },
+    close: async () => { clearInterval(poll); job.close(); await exec; },
   };
 }
 
