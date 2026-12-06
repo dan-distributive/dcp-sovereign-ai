@@ -97,6 +97,11 @@ If the host is not the admin box, copy these files to it:
 
 To see the answer a perfect labeller would give, run `node answer/ask.js --labels oracle`.
 
+## Where next
+
+What model sizes fit on which machines, and the path to 8B models and beyond:
+[How big a model can your own machines train?](https://people.distributive.network/dandesjardins/training-capacity/)
+
 ## Layout
 
 ```
