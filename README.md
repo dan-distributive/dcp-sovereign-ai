@@ -111,11 +111,16 @@ train/     export_weights.py    Qwen3 as pieces for the sandboxes (frozen layers
            fl-host.js           federated rounds in one open DCP job, FedAvg
            fl-work.js           work function: LoRA training and scoring with jax-js on WebGPU
            qwen3-jax.js         Qwen3 decoder layer in jax-js
+           bench-host.js        8B memory and step-time benchmark (--only-top for the split top stage)
+           bench-work.js        work function for the benchmark
+           qwen3-fused.js, jax-js-attn.js   decoder layer and jax-js bundle with fused attention
 build/     build_onnx.sh        merge, int4 ONNX, held-out score, publish
            merge_adapter.py, eval_labels.py
 label/     tokenize_notes.py    notes -> token ids for the data server
            swarm-host.js        labelling job, 100 notes per slice
            swarm-work.js        work function: onnxruntime-web on WebGPU, cached prompt prefix
+attn/      attn-host.js         fused attention: correctness vs CPU and per-layer speed, as one DCP job
+           attn-work.js, attn-check.js, layer-bench.js
 answer/    ask.js               roll labels up into the answer, and score it against the truth
 deploy/    provision-driver.sh, provision-worker.sh, data-server.sh
 lib/       dcp.js, common.py, pieces.py, prompt.json

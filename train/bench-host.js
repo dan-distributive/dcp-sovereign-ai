@@ -1,0 +1,132 @@
+#!/usr/bin/env node
+/**
+ * @file    fl-host.js
+ *          Federated LoRA fine-tuning on DCP. Each round, every site's shard trains the shared adapter in its
+ *          own slice, a dev slice scores the adapter going in, and the returned adapters are averaged by shard
+ *          size (FedAvg). All rounds run in one open job, so sandboxes keep the model loaded between rounds.
+ *          Slices carry only the adapter and a reference into fl-data.json on the internal data server: the
+ *          notes never pass through the scheduler.
+ *          Usage: node train/fl-host.js --server http://10.0.0.5:8000 [--rounds 3] [--epochs 1] [--lr 3e-4]
+ *                 [--resume work/adapters/round-1.json --start-round 1]
+ * @author  Dan Desjardins
+ * @date    2026-12-03
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { WORK, connect, computeGroup, option, dataServer } = require('../lib/dcp');
+
+const SERVER = dataServer();
+const DATA_URL = `${SERVER}/data/fl-data.json`;
+const rounds = Number(option('rounds', 3));
+const manifest = JSON.parse(fs.readFileSync(option('manifest', path.join(WORK, 'weights.json')), 'utf8'));
+const data = JSON.parse(fs.readFileSync(path.join(WORK, 'serve/data/fl-data.json'), 'utf8'));
+const ADAPTERS = path.join(WORK, 'adapters');
+
+/* Prompts are padded to one of a few lengths (64 apart), so each compiled program is reused */
+const longest = Math.max(...data.shards.flat().concat(data.dev).map((e) => e.ids.length));
+const buckets = [256];
+while (buckets[buckets.length - 1] < longest)
+  buckets.push(buckets[buckets.length - 1] + 64);
+
+const arg = {
+  manifest, buckets, codeTokens: data.codeTokens,
+  base: `${SERVER}/${option('model', 'model')}`, onlyTop: Boolean(option('only-top')), lib: option('lib') === 'attn', fused: option('fused') !== 'off', pieces: Math.ceil(manifest.total / (10 * 1024 * 1024)),
+  lr: Number(option('lr', 3e-4)), epochs: Number(option('epochs', 1)),
+  cacheMB: Number(option('cache-mb', 300)),
+};
+
+/* LoRA init as peft does it: A uniform in +-1/sqrt(in), B zero */
+function initAdapter()
+{
+  const H = manifest.hidden, R = manifest.rank, Q = manifest.heads * manifest.headDim, KV = manifest.kvHeads * manifest.headDim;
+  const dims = { q: [H, Q], k: [H, KV], v: [H, KV], o: [Q, H], gate: [H, manifest.ffn], up: [H, manifest.ffn], down: [manifest.ffn, H] };
+  let s = 2026;
+  const ad = {};
+  for (let j = 0; j < manifest.top; j++)
+    for (const [n, [din, dout]] of Object.entries(dims))
+    {
+      const A = new Float32Array(din * R), bound = 1 / Math.sqrt(din);
+      for (let i = 0; i < A.length; i++)
+      {
+        s = (Math.imul(s, 1103515245) + 12345) >>> 0;
+        A[i] = (s / 4294967296 * 2 - 1) * bound;
+      }
+      ad[`${j}.A_${n}`] = A;
+      ad[`${j}.B_${n}`] = new Float32Array(R * dout);
+    }
+  return ad;
+}
+
+/* FedAvg: mean of the sites' adapters weighted by their number of examples */
+function average(results)
+{
+  const total = results.reduce((a, r) => a + r.n, 0);
+  const out = {};
+  for (const k of Object.keys(results[0].adapter))
+  {
+    const acc = new Float32Array(results[0].adapter[k].length);
+    for (const r of results)
+    {
+      const a = Float32Array.from(Object.values(r.adapter[k]));
+      for (let i = 0; i < acc.length; i++)
+        acc[i] += a[i] * (r.n / total);
+    }
+    out[k] = acc;
+  }
+  return out;
+}
+
+/* One open job for all rounds; slices are added per round and results matched by slice number (from 1) */
+async function openJob(compute, name)
+{
+  const { addSlices } = require('dcp/job');
+  const job = compute.for([], String(require('./bench-work')), [arg]);
+  job.autoClose = false;
+  job.computeGroups = [computeGroup()];
+  job.public.name = name;
+  job.requires(option('lib') === 'attn' ? ['./jax-js-attn', './qwen3-fused'] : ['jax-js/jax-js.js', './qwen3-jax']);
+  job.requirements.environment = { webgpu: true };
+  const pending = new Map();
+  let next = 1;
+  job.on('result', (ev) =>
+  {
+    const done = pending.get(ev.sliceNumber);
+    pending.delete(ev.sliceNumber);
+    if (done)
+      done(ev.result);
+  });
+  job.on('error', (e) => console.log('[slice error]', e.message));
+  let exec;
+  await new Promise((resolve, reject) =>
+  {
+    job.on('accepted', () => { console.log('job', job.id); resolve(); });
+    exec = job.exec().catch(reject);
+  });
+
+  /* The scheduler reassigns a slice whose worker stops reporting progress */
+  async function one(datum)
+  {
+    const n = next++;
+    const result = new Promise((resolve) => pending.set(n, resolve));
+    await addSlices([datum], job.id);
+    return result;
+  }
+  return {
+    run: (slices) => Promise.all(slices.map(one)),
+    close: async () => { job.close(); await exec; },
+  };
+}
+
+async function main()
+{
+  const compute = await connect();
+  const job = await openJob(compute, `8B benchmark ${option('model', 'model')}${option('only-top') ? ' top only' : ''}`);
+  const n = Number(option('slices', 1));
+  const res = await job.run(Array.from({ length: n }, () => ({ mode: 'bench', data: { url: DATA_URL, dev: true }, n: Number(option('n', 16)) })));
+  for (const r of res)
+    console.log(JSON.stringify({ model: option('model', 'model'), ...r }));
+  await job.close();
+  process.exit(0);
+}
+main().catch((e) => { console.error(e); process.exit(1); });
