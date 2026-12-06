@@ -8,8 +8,13 @@
  */
 async function swarmWork(datum, arg)
 {
+  /* Loading counts as the first LOAD_SHARE of the slice, then notes labelled. The scheduler wants a
+     report every 15-30 s; the timer also covers single long steps. */
+  const LOAD_SHARE = 0.3;
+  let done = 0;
+  const advance = (f) => { done = Math.max(done, Math.min(1, f)); };
   progress(0);
-  const keepAlive = setInterval(() => progress(), 4000); /* loading can outlast the progress watchdog */
+  const keepAlive = setInterval(() => progress(done), 15000);
   try
   {
     const ort = require('ort-jspi.js');
@@ -34,7 +39,7 @@ async function swarmWork(datum, arg)
         const piece = new Uint8Array(await res.arrayBuffer());
         bytes.set(piece, off);
         off += piece.length;
-        progress();
+        advance(LOAD_SHARE * (i + 1) / arg.pieces);
       }
       const g = await fetch(arg.graph);
       if (!g.ok)
@@ -95,7 +100,8 @@ async function swarmWork(datum, arg)
       globalThis.__swarmNotes[datum.url] = await res.json();
     }
 
-    const labels = [], noteMs = [];
+    advance(LOAD_SHARE);
+    const labels = [], noteMs = [], count = datum.end - datum.start;
     for (const note of globalThis.__swarmNotes[datum.url].slice(datum.start, datum.end))
     {
       const t0 = Date.now();
@@ -107,7 +113,7 @@ async function swarmWork(datum, arg)
           best = c;
       labels.push(best);
       noteMs.push(Date.now() - t0);
-      progress();
+      advance(LOAD_SHARE + (1 - LOAD_SHARE) * labels.length / count);
     }
     return { labels, noteMs };
   }

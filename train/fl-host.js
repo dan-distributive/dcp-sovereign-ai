@@ -19,7 +19,6 @@ const { WORK, connect, computeGroup, option, dataServer } = require('../lib/dcp'
 const SERVER = dataServer();
 const DATA_URL = `${SERVER}/data/fl-data.json`;
 const rounds = Number(option('rounds', 3));
-const sliceTimeoutMs = Number(option('slice-timeout', 30)) * 60000;
 const manifest = JSON.parse(fs.readFileSync(path.join(WORK, 'weights.json'), 'utf8'));
 const data = JSON.parse(fs.readFileSync(path.join(WORK, 'serve/data/fl-data.json'), 'utf8'));
 const ADAPTERS = path.join(WORK, 'adapters');
@@ -105,20 +104,13 @@ async function openJob(compute, name)
     exec = job.exec().catch(reject);
   });
 
-  /* A slice lost with its worker can wait a long time for reassignment: after sliceTimeoutMs it is added
-     again and whichever copy returns first is used */
+  /* The scheduler reassigns a slice whose worker stops reporting progress */
   async function one(datum)
   {
-    for (;;)
-    {
-      const n = next++;
-      const result = new Promise((resolve) => pending.set(n, resolve));
-      await addSlices([datum], job.id);
-      const r = await Promise.race([result, new Promise((resolve) => setTimeout(resolve, sliceTimeoutMs, null))]);
-      if (r)
-        return r;
-      console.log(`slice ${n} (${datum.mode}) not back after ${sliceTimeoutMs / 60000} min, adding it again`);
-    }
+    const n = next++;
+    const result = new Promise((resolve) => pending.set(n, resolve));
+    await addSlices([datum], job.id);
+    return result;
   }
   return {
     run: (slices) => Promise.all(slices.map(one)),

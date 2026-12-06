@@ -36,8 +36,20 @@ module.exports = function makeQwen3(jax, cfg)
   }
 
   const rms = (t, w) => t.ref.div(np.sqrt(np.square(t).mean(-1, { keepdims: true }).add(eps))).mul(w);
-  /* Frozen layers may hold float16 weights; activations stay float32. No A means no LoRA on that projection */
-  const f32 = (W) => (W.dtype === np.float16 ? W.astype(np.float32) : W);
+  /* Frozen weights are float32, float16 or 4-bit {p, s}; activations stay float32. No A means no LoRA */
+  const shifts = new Uint32Array([0, 4, 8, 12, 16, 20, 24, 28]);
+  const f32 = (W) =>
+  {
+    if (W.p)
+    {
+      /* p: uint32 [in/8, out], nibble k of row i holds input row 8i+k as q+8; s: float32 [in/64, out] */
+      const [r8, out] = W.p.shape;
+      const sh = np.array(shifts, { dtype: np.uint32 }).reshape([1, 8, 1]);
+      const q = np.bitwiseAnd(np.rightShift(np.broadcastTo(np.expandDims(W.p, 1), [r8, 8, out]), sh), 15);
+      return q.astype(np.float32).sub(8).reshape([r8 / 8, 64, out]).mul(np.expandDims(W.s, 1)).reshape([r8 * 8, out]);
+    }
+    return W.dtype === np.float16 ? W.astype(np.float32) : W;
+  };
   const proj = (t, W, A, B) => (A ? np.matmul(t.ref, f32(W)).add(np.matmul(np.matmul(t, A), B).mul(scale)) : np.matmul(t, f32(W)));
   const rotHalf = (t) => { const [t1, t2] = np.split(t, 2, -1); return np.concatenate([t2.mul(-1), t1], -1); };
   const rope = (t, cos, sin) => t.ref.mul(cos).add(rotHalf(t).mul(sin));

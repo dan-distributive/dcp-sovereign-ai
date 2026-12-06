@@ -1,16 +1,21 @@
 /**
  * @file    fl-work.js
- *          Work function: LoRA fine-tuning of Qwen3-0.6B in a DCP sandbox, with jax-js on WebGPU.
+ *          Work function: LoRA fine-tuning of Qwen3 in a DCP sandbox, with jax-js on WebGPU.
  *          The weights load once per sandbox: lower layers frozen (forward only), top layers carry the adapter.
  *          'train' runs Adam over one site's notes and returns the updated adapter; 'eval' scores the dev set.
- *          A note's score for each barrier code is its last hidden state times that code's first-token embedding.
+ *          A note's score for each barrier code is its last hidden state times that code's first-token output row.
  * @author  Dan Desjardins
  * @date    2026-12-03
  */
 async function flWork(datum, arg)
 {
+  /* Loading counts as the first LOAD_SHARE of the slice, then examples done. The scheduler wants a
+     report every 15-30 s; the timer also covers single long steps. */
+  const LOAD_SHARE = 0.3;
+  let done = 0;
+  const advance = (f) => { done = Math.max(done, Math.min(1, f)); };
   progress(0);
-  const keepAlive = setInterval(() => progress(), 4000); /* loading can outlast the progress watchdog */
+  const keepAlive = setInterval(() => progress(done), 15000);
   try
   {
     const { jax, optax } = require('jax-js.js');
@@ -72,12 +77,14 @@ async function flWork(datum, arg)
       /* Each tensor goes to the GPU as soon as its bytes have arrived, so the host never holds the whole file.
          The embedding table stays on the host as float16: only each prompt's rows are uploaded */
       const T = {};
-      let embed16 = null;
+      let embed16 = null, head16 = null;
       const take = (name, u8) =>
       {
         const t = m.tensors[name];
         if (name === 'embed')
           embed16 = new Uint16Array(u8.buffer, u8.byteOffset, t.bytes / 2);
+        else if (name === 'head')
+          head16 = new Uint16Array(u8.buffer, u8.byteOffset, t.bytes / 2);
         else if (t.dtype === 'float16')
         {
           const bits = new Uint16Array(u8.buffer, u8.byteOffset, t.bytes / 2), f32 = new Float32Array(bits.length);
@@ -85,6 +92,8 @@ async function flWork(datum, arg)
             f32[i] = lut[bits[i]];
           T[name] = np.array(f32).reshape(t.shape);
         }
+        else if (t.dtype === 'q4')
+          T[name] = np.array(new Uint32Array(u8.buffer, u8.byteOffset, t.bytes / 4), { dtype: np.uint32 }).reshape(t.shape);
         else
           T[name] = np.array(new Float32Array(u8.buffer, u8.byteOffset, t.bytes / 4)).reshape(t.shape);
       };
@@ -116,14 +125,14 @@ async function flWork(datum, arg)
         }
         const keepFrom = next < order.length ? m.tensors[order[next]].offset : have;
         pieces = pieces.filter((p) => p.start + p.u8.length > keepFrom);
-        progress();
+        advance(LOAD_SHARE * (i + 1) / arg.pieces);
       }
 
       const layerWeights = (i) =>
       {
         const o = {};
         for (const n of Object.keys(PROJ))
-          o[`W_${n}`] = T[`L${i}.W_${n}`];
+          o[`W_${n}`] = T[`L${i}.S_${n}`] ? { p: T[`L${i}.W_${n}`], s: T[`L${i}.S_${n}`] } : T[`L${i}.W_${n}`];
         for (const n of ['input_layernorm', 'post_attention_layernorm', 'q_norm', 'k_norm'])
           o[`norm_${n}`] = T[`L${i}.norm_${n}`];
         return o;
@@ -131,14 +140,17 @@ async function flWork(datum, arg)
       const lower = [], top = [];
       for (let i = 0; i < m.layers; i++)
         (i < m.layers - m.top ? lower : top).push(layerWeights(i));
-      const embedRows = (ids, len) =>
+      const rowsOf = (table, ids, len) =>
       {
         const out = new Float32Array(len * H);
         for (let r = 0; r < ids.length; r++)
           for (let c = 0; c < H; c++)
-            out[r * H + c] = lut[embed16[ids[r] * H + c]];
+            out[r * H + c] = lut[table[ids[r] * H + c]];
         return np.array(out).reshape([len, H]);
       };
+      const embedRows = (ids, len) => rowsOf(embed16, ids, len);
+      /* untied models score the codes with the output head; only those rows are kept */
+      const codeRows = rowsOf(head16 || embed16, arg.codeTokens, arg.codeTokens.length);
       const q3 = makeQwen3(jax, { hidden: H, heads: m.heads, kvHeads: m.kvHeads, headDim: m.headDim, eps: m.eps, scale: m.scale, ropeTheta: m.ropeTheta });
       const rms = (t, w) => t.ref.div(np.sqrt(np.square(t).mean(-1, { keepdims: true }).add(m.eps))).mul(w);
 
@@ -166,7 +178,7 @@ async function flWork(datum, arg)
       const lossOf = (p, ...rest) => jax.nn.logSoftmax(scoresOf(p, ...rest.slice(0, -1)), -1).mul(rest[rest.length - 1]).sum().mul(-1);
       return {
         base: arg.base, lower, top, finalNorm: T.final_norm, embedRows, q3, lowerFwd,
-        codeRows: embedRows(arg.codeTokens, arg.codeTokens.length),
+        codeRows,
         scores: jax.jit(scoresOf), step: jax.jit(jax.valueAndGrad(lossOf)),
         tables: {}, cache: new Map(), cacheBytes: 0,
       };
@@ -177,6 +189,7 @@ async function flWork(datum, arg)
       globalThis.__flModel = await loadModel();
     const S = globalThis.__flModel;
     const loadMs = Date.now() - t0;
+    advance(LOAD_SHARE);
 
     /* The notes stay on the internal data server; the slice carries only a reference. Cached per sandbox */
     globalThis.__flData = globalThis.__flData || {};
@@ -257,7 +270,7 @@ async function flWork(datum, arg)
           await h.ref.data();
         const s = Array.from(await S.scores(p.ref, refs(S.top), h, ...args).data());
         preds.push(s.indexOf(Math.max(...s)));
-        progress();
+        advance(LOAD_SHARE + (1 - LOAD_SHARE) * preds.length / examples.length);
       }
       p.dispose();
       return { mode: 'eval', preds, n: examples.length, correct: examples.filter((ex, i) => ex.y === preds[i]).length,
@@ -305,7 +318,7 @@ async function flWork(datum, arg)
         const [l, g] = S.step(p.ref, refs(S.top), h, ...args, yHot(examples[idx].y));
         [p, state] = update(g, state, p);
         losses.push((await l.data())[0]);
-        progress();
+        advance(LOAD_SHARE + (1 - LOAD_SHARE) * losses.length / (arg.epochs * examples.length));
       }
     }
     return { mode: 'train', n: examples.length, steps: losses.length, meanLoss: losses.reduce((a, b) => a + b, 0) / losses.length,

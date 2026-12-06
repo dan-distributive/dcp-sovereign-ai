@@ -106,7 +106,7 @@ What model sizes fit on which machines, and the path to 8B models and beyond:
 
 ```
 data/      generate.py          synthetic hospital network: admissions, ALC episodes, notes, hidden labels
-train/     export_weights.py    Qwen3-0.6B as pieces for the sandboxes (frozen layers float16)
+train/     export_weights.py    Qwen3 as pieces for the sandboxes (frozen layers float16, or 4-bit with --bits 4)
            make_shards.py       per-site training shards and a dev set
            fl-host.js           federated rounds in one open DCP job, FedAvg
            fl-work.js           work function: LoRA training and scoring with jax-js on WebGPU
