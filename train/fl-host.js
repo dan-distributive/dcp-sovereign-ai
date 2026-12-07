@@ -18,6 +18,24 @@ const { WORK, connect, computeGroup, option, dataServer } = require('../lib/dcp'
 
 const SERVER = dataServer();
 const pollMin = Number(option('poll-min', 3));
+/* --adapter-url: slices carry the URL of the adapter going into round r, <url>/round-<r>.f32, instead of the adapter.
+   The data server must serve the ADAPTERS directory there (copy each round's .f32 if the host runs elsewhere) */
+const ADAPTER_URL = option('adapter-url');
+/* Raw float32 in the work function's SPEC order: layer, then q k v o gate up down, A before B */
+function saveF32(ad, file)
+{
+  const keys = [];
+  for (let j = 0; j < manifest.top; j++)
+    for (const n of ['q', 'k', 'v', 'o', 'gate', 'up', 'down'])
+      keys.push(`${j}.A_${n}`, `${j}.B_${n}`);
+  const fd = fs.openSync(file, 'w');
+  for (const k of keys)
+  {
+    const a = Float32Array.from(ad[k]);
+    fs.writeSync(fd, new Uint8Array(a.buffer));
+  }
+  fs.closeSync(fd);
+}
 const DATA_URL = `${SERVER}/data/fl-data.json`;
 const rounds = Number(option('rounds', 3));
 const manifest = JSON.parse(fs.readFileSync(path.join(WORK, 'weights.json'), 'utf8'));
@@ -158,8 +176,11 @@ async function main()
   for (let r = Number(option('start-round', 0)); r <= rounds; r++)
   {
     const t0 = Date.now();
-    const train = r < rounds ? data.shards.map((_, i) => ({ mode: 'train', data: { url: DATA_URL, index: i }, adapter, seed: 1000 * r + i + 1 })) : [];
-    const res = await job.run([...train, { mode: 'eval', data: { url: DATA_URL, dev: true }, adapter }]);
+    if (ADAPTER_URL)
+      saveF32(adapter, path.join(ADAPTERS, `round-${r}.f32`));
+    const given = ADAPTER_URL ? { adapterUrl: `${ADAPTER_URL}/round-${r}.f32` } : { adapter };
+    const train = r < rounds ? data.shards.map((_, i) => ({ mode: 'train', data: { url: DATA_URL, index: i }, ...given, seed: 1000 * r + i + 1 })) : [];
+    const res = await job.run([...train, { mode: 'eval', data: { url: DATA_URL, dev: true }, ...given }]);
     const ev = res.pop();
     console.log(JSON.stringify({ afterRounds: r, devAccuracy: +(ev.correct / ev.n).toFixed(3),
       sites: data.sites, examples: res.map((x) => x.n), trainLoss: res.map((x) => +x.meanLoss.toFixed(3)),

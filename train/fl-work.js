@@ -46,10 +46,27 @@ async function flWork(datum, arg)
     };
     const toParams = (ad) =>
     {
+      if (ad instanceof Float32Array)
+      {
+        if (ad.length !== size)
+          throw new Error(`adapter has ${ad.length} values, expected ${size}`);
+        return np.array(ad);
+      }
       const f = new Float32Array(size);
       for (const [key, , , , o] of SPEC)
         f.set(ad[key], o);
       return np.array(f);
+    };
+    /* The adapter comes inline, or by URL from the data server as raw float32 in SPEC order (an 8B adapter is
+       too big for a slice, and as JSON too big for the sandbox heap) */
+    const adapterIn = async () =>
+    {
+      if (!datum.adapterUrl)
+        return datum.adapter;
+      const res = await fetch(datum.adapterUrl);
+      if (!res.ok)
+        throw new Error(`adapter ${datum.adapterUrl}: HTTP ${res.status}`);
+      return new Float32Array(await res.arrayBuffer());
     };
     const fromParams = async (p) =>
     {
@@ -261,7 +278,7 @@ async function flWork(datum, arg)
 
     if (datum.mode === 'eval')
     {
-      const p = toParams(datum.adapter);
+      const p = toParams(await adapterIn());
       const preds = [];
       for (const ex of examples)
       {
@@ -278,7 +295,7 @@ async function flWork(datum, arg)
     }
 
     /* train: Adam over the shard with a fresh optimizer state each round (FedAvg) */
-    let p = toParams(datum.adapter);
+    let p = toParams(await adapterIn());
     const solver = optax.adam(arg.lr);
     let state = solver.init(p.ref);
     const update = jax.jit((g, st, pp) => { const [u, st2] = solver.update(g, st); return [optax.applyUpdates(pp, u), st2]; });
