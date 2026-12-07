@@ -97,6 +97,28 @@ If the host is not the admin box, copy these files to it:
 
 To see the answer a perfect labeller would give, run `node answer/ask.js --labels oracle`.
 
+## Qwen3-8B on 16 GB GPUs
+
+The same fine-tune runs on Qwen3-8B, with the frozen layers in 4-bit and LoRA on the top 4 layers. On two NVIDIA
+T4s (16 GB), three federated rounds took dev accuracy from 87.3% to 88.7%, 91.3% and then 93.0%. Each worker used
+8.4 GB of GPU memory at 1.7 s per step, and a round took 52 to 62 minutes.
+
+```
+python3 train/export_weights.py --base <Qwen3-8B dir> --bits 4      # 9 GB of pieces in work/serve/model/
+node train/fl-host.js --server <data server> --rounds 3 --adapter-url <data server>/adapters
+```
+
+- `--adapter-url`: an 8B adapter is about 19 MB of float32 per round, too big to send inline (`addSlices` hangs on
+  ~105 MB of JSON, and parsing it runs the sandbox out of heap). The host writes `work/adapters/round-<r>.f32`, and
+  the work function fetches it from `<url>/round-<r>.f32`. If the host does not run on the data server, copy the
+  file into the data server's `serve/adapters/` before each round.
+- `--resume work/adapters/round-<r>.json --start-round <r>` restarts from a saved round.
+- The host also polls `fetchResults` every `--poll-min` minutes (default 3), because result events can stop
+  arriving on long open jobs. This is temporary, until DCP delivers them reliably.
+- `train/bench-host.js` measures memory and step time without a full run; `--only-top` measures the top stage of
+  the split (4.2 GB peak, 0.32 s per step on a T4).
+- Not yet working: 8B on 8 GB machines, and LoRA on all 36 layers (crashes while loading on a 16 GB GPU).
+
 ## Where next
 
 What model sizes fit on which machines, and the path to 8B models and beyond:
@@ -113,7 +135,6 @@ train/     export_weights.py    Qwen3 as pieces for the sandboxes (frozen layers
            qwen3-jax.js         Qwen3 decoder layer in jax-js
            bench-host.js        8B memory and step-time benchmark (--only-top for the split top stage)
            bench-work.js        work function for the benchmark
-           qwen3-fused.js, jax-js-attn.js   decoder layer and jax-js bundle with fused attention
 build/     build_onnx.sh        merge, int4 ONNX, held-out score, publish
            merge_adapter.py, eval_labels.py
 label/     tokenize_notes.py    notes -> token ids for the data server
@@ -121,6 +142,7 @@ label/     tokenize_notes.py    notes -> token ids for the data server
            swarm-work.js        work function: onnxruntime-web on WebGPU, cached prompt prefix
 attn/      attn-host.js         fused attention: correctness vs CPU and per-layer speed, as one DCP job
            attn-work.js, attn-check.js, layer-bench.js
+           qwen3-fused.js, jax-js-attn.js   decoder layer and jax-js bundle with fused attention
 answer/    ask.js               roll labels up into the answer, and score it against the truth
 deploy/    provision-driver.sh, provision-worker.sh, data-server.sh
 lib/       dcp.js, common.py, pieces.py, prompt.json
