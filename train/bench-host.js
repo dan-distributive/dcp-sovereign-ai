@@ -14,7 +14,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { WORK, connect, computeGroup, option, dataServer } = require('../lib/dcp');
+const { WORK, connect, prepareJob, option, dataServer } = require('../lib/dcp');
 
 const SERVER = dataServer();
 const pollMin = Number(option('poll-min', 3));
@@ -84,7 +84,7 @@ async function openJob(compute, name)
   const { addSlices, fetchResults } = require('dcp/job');
   const job = compute.for([], String(require('./bench-work')), [arg]);
   job.autoClose = false;
-  job.computeGroups = [computeGroup()];
+  await prepareJob(job);
   job.public.name = name;
   job.requires(option('lib') === 'attn' ? ['./jax-js-attn', './qwen3-fused'] : ['jax-js/jax-js.js', './qwen3-jax']);
   job.requirements.environment = { webgpu: true };
@@ -107,7 +107,7 @@ async function openJob(compute, name)
   });
 
   /* Temporary: a lost result event used to stall a run for hours, so also poll the scheduler for stored
-     results every pollMin minutes. Fetching removes a result, so whichever path gets it first delivers it.
+     results every pollMin minutes. Fetching does not remove a result; a slice is delivered once, by whichever path is first.
      Remove once the platform guarantees result delivery. */
   let polling = false;
   const poll = setInterval(async () =>

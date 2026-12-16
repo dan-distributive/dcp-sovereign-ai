@@ -10,6 +10,8 @@ import argparse, json, os, random, sys
 from collections import Counter
 import numpy as np, onnxruntime as ort
 
+ort.disable_telemetry_events()  # nothing about this run leaves the network
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 from common import CODES, DATA, PROMPT, SUFFIX, read_jsonl, tokenizer  # noqa: E402
 

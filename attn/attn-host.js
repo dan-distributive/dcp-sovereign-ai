@@ -1,11 +1,11 @@
 /** Runs attn-work.js as one DCP job in the private group; prints each result line */
 'use strict';
-const { connect, computeGroup } = require('../lib/dcp');
+const { connect, prepareJob } = require('../lib/dcp');
 (async () =>
 {
   const compute = await connect();
   const job = compute.for([process.argv[2] || 'all'], require('./attn-work'));
-  job.computeGroups = [computeGroup()];
+  await prepareJob(job);
   job.public.name = 'jax-js fused attention test';
   job.requires(['./jax-js-attn', './qwen3-fused', './attn-check', './layer-bench']);
   job.requirements.environment = { webgpu: true };
