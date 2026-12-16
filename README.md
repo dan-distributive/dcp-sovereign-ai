@@ -81,8 +81,9 @@ instead allow the origin for the whole group, for workers configured to trust th
 
 **Browser workers** (the Portal's Worker page) need `deploy/data-server.py`, which sends the CORS and
 Private Network Access headers a web page needs; it allows the Portal's origin only (`ALLOW_ORIGINS` to change).
-A browser also refuses plain `http://` from an HTTPS page unless the server is `localhost`, so without HTTPS and a
-trusted certificate this works only with the data server on the worker's own machine. Joining a compute group
+A browser also refuses plain `http://` from an HTTPS page unless the server is on the same machine
+(`127.0.0.1`), so without HTTPS and a trusted certificate this works only with the data server on the worker's
+own machine. Joining a compute group
 from the Worker page is not in the Portal's interface yet.
 
 The job scripts are configured from the environment:
@@ -128,6 +129,10 @@ python3 label/tokenize_notes.py
 node label/swarm-host.js                 # -> work/labels.json
 node answer/ask.js                       # -> work/answer.md
 ```
+
+On a single machine, use `127.0.0.1` everywhere: `deploy/data-server.sh 127.0.0.1` and
+`DATA_SERVER=http://127.0.0.1:8000`. Not `localhost`, which often resolves to the IPv6 address `::1` first, so
+the sandboxes cannot reach a server listening on `127.0.0.1`.
 
 If the host is not the admin box, copy these files to it, keeping their paths under `work/`:
 
@@ -212,6 +217,10 @@ tools/     whoami.js            which identity and bank account the scripts will
 - **A worker that ends every slice in seconds** (log shows `Terminated` with no `Slice Completed`, `nvidia-smi`
   shows no memory in use): run `sudo systemctl restart dcp-evaluator dcp-worker`. Seen once on dcp-worker 8.0.1,
   on the next job after the fine-tune.
+- **A worker that restarts in a loop** (`journalctl -u dcp-worker` shows `Must initWorker before posting
+  messages`, then `shutdown, exit code = 25`, and the restart counter climbs): the evaluator on port 9000 is stale,
+  often left from an earlier install. Run `sudo systemctl restart dcp-evaluator dcp-worker`. If that does not
+  stop it, `sudo ss -ltnp | grep ':9000'` shows what holds the port; stop that process and restart both again.
 - **The data is synthetic.** It does not describe any real patient, staff member or facility. The barrier mix
   differs by site and drifts by quarter, so there is a real answer to find.
 
