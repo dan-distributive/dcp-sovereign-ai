@@ -14,7 +14,9 @@ export DEBIAN_FRONTEND=noninteractive
 sudo mkdir -p /etc/systemd/system/dcp-worker.service.d
 printf '[Service]\nExecStart=\nExecStart="/opt/dcp/bin/dcp-worker.sh" --output=console --no-global --max-sandboxes=1\n' \
   | sudo tee /etc/systemd/system/dcp-worker.service.d/no-global.conf > /dev/null
-wget -qO- https://apt.distributive.network/apt-setup.sh | bash
+SETUP=$(curl -fsS https://apt.distributive.network/apt-setup.sh) \
+  || { echo "could not download apt-setup.sh from apt.distributive.network (see the curl error above)" >&2; exit 1; }
+bash <<< "$SETUP"
 sudo -E apt-get install -y -qq dcp-worker
 sudo systemctl stop dcp-worker
 

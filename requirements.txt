@@ -1,8 +1,12 @@
+# Tested 2026-12-15 with Python 3.12: torch 2.15.0 (CPU build is enough), transformers 5.27.1,
+# onnxruntime 1.32.0, onnxruntime-genai 0.20.0, numpy 2.5.5.
 numpy
 torch
 transformers
 safetensors
 tokenizers
 onnx
+onnx-ir
 onnxruntime
 onnxruntime-genai
+huggingface_hub

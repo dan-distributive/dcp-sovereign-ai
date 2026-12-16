@@ -45,18 +45,57 @@ How that was done:
 - **Workers:** machines with a WebGPU-capable GPU running `dcp-worker`, joined to a private compute group. This
   was tested with 16 GB NVIDIA T4s on Ubuntu. Provisioning scripts are in `deploy/`.
 - **An admin box inside the network:** runs the Python steps and the data server.
-  - Python 3.12, `pip install -r requirements.txt`
+  - Python 3.12, `pip install -r requirements.txt` (a CPU-only torch is enough)
   - about 16 GB of RAM for the ONNX build
 - **A host for the job scripts:** Node 22+ and `npm install`. This can be the admin box.
-- **A DCP account:** credits in `~/.dcp/default.keystore` pay for the jobs.
+- **A DCP account** with compute credits, and a compute group (below).
+
+### DCP keys
+
+The job scripts use two keys, both in `~/.dcp/` by default:
+
+- **Identity** (`id.keystore`): signs the requests. Use an API key from the Portal instead with
+  `DCP_API_KEY`, or another keystore file with `DCP_IDENTITY_KEY=<path>`. Some DCP tools create a random
+  `id.keystore` if none exists, so an unfamiliar address there is usually one of those. An API key with the
+  `job-creation` purpose is enough: it deploys, and a key with `job.exec` may also fetch results, pause and
+  cancel the jobs it deployed. To cancel or fetch from a different key, give that one `job-management`. See
+  [Identity and access](https://docs.dcp.dev/api/jnu/access.html).
+- **Bank account** (`default.keystore`): pays for the jobs, and can cancel any job it paid for. To use another
+  account, download its keystore from the Portal's Bank page and point `DCP_PAYMENT_KEYSTORE` at it. Its
+  passphrase is asked for when a job is deployed. If you have lost it, the Bank page can download the account's
+  keystore again with a new passphrase.
+
+`node tools/whoami.js` prints which identity and bank account the scripts will use, without deploying anything;
+compare the addresses with the Portal.
+
+### Compute group
+
+Jobs run only in a private compute group, never the public one, because only your workers can reach the data
+server. Compute groups are created by Distributive: ask for one, and you get a join key and secret for the
+workers and an attach key and secret for the jobs (`DCP_GROUP`).
+
+Using an existing group whose workers were not set up with `deploy/provision-worker.sh`: every worker must be able
+to reach the data server on the network, and must allow its origin (`allowOrigins.any` in the worker's
+`dcp-config.js`, as `provision-worker.sh` writes it), or every slice fails on its first fetch. Distributive can
+instead allow the origin for the whole group, for workers configured to trust their group's origins.
+
+**Browser workers** (the Portal's Worker page) need `deploy/data-server.py`, which sends the CORS and
+Private Network Access headers a web page needs; it allows the Portal's origin only (`ALLOW_ORIGINS` to change).
+A browser also refuses plain `http://` from an HTTPS page unless the server is `localhost`, so without HTTPS and a
+trusted certificate this works only with the data server on the worker's own machine. Joining a compute group
+from the Worker page is not in the Portal's interface yet.
 
 The job scripts are configured from the environment:
 
 | Variable | Meaning |
 |---|---|
-| `DCP_GROUP` | your compute group, as `attachKey:attachSecret` (required; jobs never go to the public group) |
-| `DCP_API_KEY` | API key that owns the jobs (optional; defaults to your `~/.dcp` identity) |
+| `DCP_GROUP` | your compute group, as `attachKey:attachSecret` (required) |
 | `DATA_SERVER` | base URL of the internal data server, e.g. `http://10.0.0.5:8000` (or pass `--server`) |
+| `DCP_API_KEY` | API key to use as the identity (optional; default `~/.dcp/id.keystore`) |
+| `DCP_PAYMENT_KEYSTORE` | keystore file of the bank account that pays (optional; default `~/.dcp/default.keystore`) |
+
+The sandboxes load two libraries from DCP's package manager with `job.requires`: `jax-js` (training) and
+`ort-webgpu-dcp` (labelling). Both are published there already; nothing to install.
 
 ## Run it
 
@@ -66,13 +105,13 @@ Everything the pipeline makes goes under `work/`.
 # Admin box: data, base model, training inputs
 pip install -r requirements.txt
 python3 data/generate.py
-hf download Qwen/Qwen3-0.6B --local-dir work/base
+hf download Qwen/Qwen3-0.6B --local-dir work/base   # hf comes with huggingface_hub
 python3 train/export_weights.py          # weights in 10 MiB pieces -> work/serve/model/
 python3 train/make_shards.py             # one shard per site (A, B, C+D) + dev set -> work/serve/data/
 deploy/data-server.sh 10.0.0.5           # private address only; leave running
 
 # Workers (each machine, once)
-deploy/provision-driver.sh               # then reboot
+deploy/provision-driver.sh               # fresh GPU servers only (pins the 570 driver); then reboot
 DCP_JOIN_KEY=... DCP_JOIN_SECRET=... DATA_SERVER=http://10.0.0.5:8000 PAYMENT_ADDRESS=0x... deploy/provision-worker.sh
 
 # Host: federated fine-tune
@@ -96,6 +135,13 @@ If the host is not the admin box, copy these files to it:
 - for `ask.js`: `work/data/`
 
 To see the answer a perfect labeller would give, run `node answer/ask.js --labels oracle`.
+
+`onnxruntime` and `onnxruntime-genai` send usage telemetry to Microsoft by default. `build/eval_labels.py` turns it
+off; the ONNX builder (`build/build_onnx.sh`) does not offer a switch, so block `mobile.events.data.microsoft.com`
+on the admin box if nothing may leave the network. Nothing breaks without it.
+
+`tools/cancel-job.js <jobId>` cancels a job left running after a host is stopped. It prints the scheduler's reply;
+an unknown job id is not reported as an error, so check the job in the Portal.
 
 ## Qwen3-8B on 16 GB GPUs
 
@@ -135,6 +181,7 @@ train/     export_weights.py    Qwen3 as pieces for the sandboxes (frozen layers
            qwen3-jax.js         Qwen3 decoder layer in jax-js
            bench-host.js        8B memory and step-time benchmark (--only-top for the split top stage)
            bench-work.js        work function for the benchmark
+           jax-js-attn.js, qwen3-fused.js   copies of attn/'s, loaded by bench-host.js --lib attn
 build/     build_onnx.sh        merge, int4 ONNX, held-out score, publish
            merge_adapter.py, eval_labels.py
 label/     tokenize_notes.py    notes -> token ids for the data server
@@ -144,9 +191,10 @@ attn/      attn-host.js         fused attention: correctness vs CPU and per-laye
            attn-work.js, attn-check.js, layer-bench.js
            qwen3-fused.js, jax-js-attn.js   decoder layer and jax-js bundle with fused attention
 answer/    ask.js               roll labels up into the answer, and score it against the truth
-deploy/    provision-driver.sh, provision-worker.sh, data-server.sh
+deploy/    provision-driver.sh, provision-worker.sh, data-server.sh (runs data-server.py)
 lib/       dcp.js, common.py, pieces.py, prompt.json
-tools/     cancel-job.js        cancel an orphaned job
+tools/     whoami.js            which identity and bank account the scripts will use
+           cancel-job.js        cancel an orphaned job
 ```
 
 ## Notes
