@@ -56,8 +56,11 @@ The job scripts use two keys, both in `~/.dcp/` by default:
 
 - **Identity** (`id.keystore`): signs the requests. Use an API key from the Portal instead with
   `DCP_API_KEY`, or another keystore file with `DCP_IDENTITY_KEY=<path>`. Some DCP tools create a random
-  `id.keystore` if none exists, so an unfamiliar address there is usually one of those.
-- **Bank account** (`default.keystore`): pays for the jobs and owns them (cancelling needs it). To use another
+  `id.keystore` if none exists, so an unfamiliar address there is usually one of those. An API key with the
+  `job-creation` purpose is enough: it deploys, and a key with `job.exec` may also fetch results, pause and
+  cancel the jobs it deployed. To cancel or fetch from a different key, give that one `job-management`. See
+  [Identity and access](https://docs.dcp.dev/api/jnu/access.html).
+- **Bank account** (`default.keystore`): pays for the jobs, and can cancel any job it paid for. To use another
   account, download its keystore from the Portal's Bank page and point `DCP_PAYMENT_KEYSTORE` at it. Its
   passphrase is asked for when a job is deployed. If you have lost it, the Bank page can download the account's
   keystore again with a new passphrase.

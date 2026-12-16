@@ -2,8 +2,9 @@
 /**
  * @file    cancel-job.js
  *          Cancel jobs you own. Stopping a client does not cancel its job, so an orphaned job keeps its slices on
- *          the workers until cancelled. The owner is the bank account that paid (DCP_PAYMENT_KEYSTORE or
- *          ~/.dcp/default.keystore). Prints the scheduler's reply: an unknown job id is not reported as an error,
+ *          the workers until cancelled. Signs with the bank account that paid (DCP_PAYMENT_KEYSTORE or
+ *          ~/.dcp/default.keystore): the scheduler accepts the payer or the owning account's key, and ignores the
+ *          owner field. Prints the scheduler's reply: an unknown job id is not reported as an error,
  *          so check that the reply names the escrow released, or look the job up in the Portal.
  *          Usage: node tools/cancel-job.js <jobId>...
  * @author  Dan Desjardins
