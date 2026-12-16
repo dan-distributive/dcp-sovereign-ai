@@ -103,6 +103,7 @@ Everything the pipeline makes goes under `work/`.
 
 ```bash
 # Admin box: data, base model, training inputs
+python3 -m venv .venv && . .venv/bin/activate   # Ubuntu: sudo apt install python3.12-venv first
 pip install -r requirements.txt
 python3 data/generate.py
 hf download Qwen/Qwen3-0.6B --local-dir work/base   # hf comes with huggingface_hub
@@ -128,11 +129,14 @@ node label/swarm-host.js                 # -> work/labels.json
 node answer/ask.js                       # -> work/answer.md
 ```
 
-If the host is not the admin box, copy these files to it:
+If the host is not the admin box, copy these files to it, keeping their paths under `work/`:
 
 - for `fl-host.js`: `work/weights.json` and `work/serve/data/fl-data.json`
-- for `swarm-host.js`: `work/prompt.json` and `work/serve/model-ft/{pieces.json,genai_config.json}`
+- for `swarm-host.js`: `work/prompt.json`, `work/serve/model-ft/pieces.json` and
+  `work/serve/model-ft/genai_config.json`
 - for `ask.js`: `work/data/`
+
+and copy `work/adapters/round-3.json` from the host back to the admin box before `build/build_onnx.sh`.
 
 To see the answer a perfect labeller would give, run `node answer/ask.js --labels oracle`.
 
@@ -205,6 +209,9 @@ tools/     whoami.js            which identity and bank account the scripts will
 - **Private group only.** A worker outside your network cannot reach the data server, so it would fail any slice
   it picked up. Jobs always target `DCP_GROUP`.
 - **Stopping a host does not cancel its job.** Use `tools/cancel-job.js <jobId>`.
+- **A worker that ends every slice in seconds** (log shows `Terminated` with no `Slice Completed`, `nvidia-smi`
+  shows no memory in use): run `sudo systemctl restart dcp-evaluator dcp-worker`. Seen once on dcp-worker 8.0.1,
+  on the next job after the fine-tune.
 - **The data is synthetic.** It does not describe any real patient, staff member or facility. The barrier mix
   differs by site and drifts by quarter, so there is a real answer to find.
 
